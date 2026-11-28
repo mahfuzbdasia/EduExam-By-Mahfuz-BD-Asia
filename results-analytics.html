@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Results — EduExam</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<nav class="navbar">
+  <div class="container">
+    <a href="index.html" class="brand">📘 EduExam</a>
+    <div class="nav-links"><a href="teacher-dashboard.html">&larr; Back to Dashboard</a></div>
+  </div>
+</nav>
+
+<div class="container" style="padding-top:30px;">
+  <div id="content" class="center-loading">Loading results…</div>
+</div>
+
+<footer>Built for educational use — free forever. &copy; EduExam</footer>
+
+<script src="js/utils.js"></script>
+<script src="js/report-view.js"></script>
+<script src="js/ai-config.js"></script>
+<script src="js/ai-grader.js"></script>
+<script type="module">
+  import {
+    auth, db, onAuthStateChanged, doc, getDoc, collection, query, where, getDocs, updateDoc,
+  } from "./js/firebase-init.js";
+
+  const params = new URLSearchParams(window.location.search);
+  const examId = params.get("id");
+  const content = document.getElementById("content");
+  let exam = null, submitted = [], currentUid = null, hasCq = false, aiRunning = false;
+  const $ = (id) => document.getElementById(id);
+
+  onAuthStateChanged(auth, async (user) => {
+    if (!user || !user.emailVerified) { window.location.href = "teacher-login.html"; return; }
+    currentUid = user.uid;
+    EduAI.setTokenProvider(() => user.getIdToken());
+    await load(user.uid);
+  });
+
+  async function load(uid) {
+    if (!examId) { content.innerHTML = `<div class="alert error">No exam specified.</div>`; return; }
+    const examSnap = await getDoc(doc(db, "exams", examId));
+    if (!examSnap.exists() || examSnap.data().teacherId !== uid) {
+      content.innerHTML = `<div class="alert error">Exam not found or you don't have access.</div>`;
+      return;
+    }
+    exam = examSnap.data();
+    hasCq = (exam.questions || []).some((q) => q.type === "cq");
+    const cqQs = (exam.questions || []).filter((q) => q.type === "cq");
+
+    const subQ = query(collection(db, "submissions"), where("examId", "==", examId), where("teacherId", "==", uid));
+    const subSnap = await getDocs(subQ);
+    const submissions = [];
+    subSnap.forEach(d => submissions.push({ id: d.id, ...d.data() }));
+    submitted = submissions.filter(s => s.status === "submitted" || s.status === "graded");
+
+    let avg = 0, high = 0, low = 0;
+    if (submitted.length > 0) {
+      const percents = submitted.map(s => s.maxScore > 0 ? (s.totalScore / s.maxScore) * 100 : 0);
+      avg = Math.round(percents.reduce((a, b) => a + b, 0) / percents.length);
+      high = Math.round(Math.max(...percents));
+      low = Math.round(Math.min(...percents));
+    }
+
+    const rows = submitted.length === 0
+      ? `<tr><td colspan="8" style="text-align:center; color:var(--muted);">No submissions yet.</td></tr>`
+      : submitted.map((s, idx) => `
+        <tr>
+          <td>${EduUtils.escapeHtml(s.studentName)}</td>
+          <td>${EduUtils.escapeHtml(s.studentRoll || "-")}</td>
+          <td>${s.totalScore} / ${s.maxScore}</td>
+          <td>${s.maxScore > 0 ? Math.round((s.totalScore / s.maxScore) * 100) : 0}%</td>
+          <td>${s.tabSwitchCount || 0}</td>
+          ${hasCq ? `<td>${cqQs.every((q) => s.cqMarks && s.cqMarks[q.id]) ? EduUtils.cqSum(s.cqMarks, exam.questions) : "⏳"}</td>` : ""}
+          <td>
+            <button class="btn secondary small rptBtn" data-i="${idx}">🖨 Report</button>
+            ${hasCq ? `<button class="btn secondary small reviewBtn" data-i="${idx}">✏️ Review</button>` : ""}
+          </td>
+        </tr>`).join("");
+
+    const pendingCount = submitted.filter((s) => cqQs.some((q) => !(s.cqMarks && s.cqMarks[q.id]))).length;
+    const aiCardHtml = `
+      <div class="card" id="aiCard">
+        <strong>🤖 Written (CQ) answers — AI grading</strong>
+        <p style="color:var(--muted); font-size:13px; margin:6px 0 10px;">
+          ${pendingCount} of ${submitted.length} submission(s) still have unmarked written answers. The AI compares each
+          student's answer with your reference answer, gives marks, and the marks are added to the student's total.
+          You can change any mark with ✏️ Review.
+        </p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input type="password" id="aiKey" placeholder="Extra Gemini API key (optional)" autocomplete="off" style="flex:1; min-width:220px; margin:0;">
+          <input type="text" id="aiModel" placeholder="model name" style="width:210px; margin:0;">
+          <button class="btn secondary small" id="aiSaveBtn">Save</button>
+        </div>
+        <div style="font-size:12px; color:var(--muted); margin:6px 0 10px;">
+          <span id="aiKeyCount"></span> Main keys are stored securely on the server (Vercel). A key typed here is saved only in this browser and used in addition.
+        </div>
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <button class="btn" id="aiRunBtn">🤖 Grade pending with AI</button>
+          <label style="display:flex; gap:6px; align-items:center; margin:0; font-size:13px;">
+            <input type="checkbox" id="aiForce" style="width:auto; margin:0;"> Re-grade AI-marked too (your own edits are kept)
+          </label>
+          <span id="aiProgress" style="font-size:13px; color:var(--muted);"></span>
+        </div>
+      </div>`;
+    content.innerHTML = `
+      <h2>${EduUtils.escapeHtml(exam.title)} — Results</h2>
+      <div class="card" style="display:flex; gap:30px; flex-wrap:wrap;">
+        <div><div style="color:var(--muted); font-size:13px;">Submissions</div><div style="font-size:24px; font-weight:700;">${submitted.length}</div></div>
+        <div><div style="color:var(--muted); font-size:13px;">Average</div><div style="font-size:24px; font-weight:700;">${avg}%</div></div>
+        <div><div style="color:var(--muted); font-size:13px;">Highest</div><div style="font-size:24px; font-weight:700;">${high}%</div></div>
+        <div><div style="color:var(--muted); font-size:13px;">Lowest</div><div style="font-size:24px; font-weight:700;">${low}%</div></div>
+      </div>
+      ${hasCq ? aiCardHtml : ""}
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+          <strong>Student Results</strong>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn secondary small" id="printAllBtn">🖨 Print all reports (PDF)</button>
+            <button class="btn secondary small" id="exportBtn">Export CSV</button>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>Roll</th><th>Score</th><th>%</th><th>Tab-switches</th>${hasCq ? "<th>Written</th>" : ""}<th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+
+    document.getElementById("exportBtn")?.addEventListener("click", () => exportCsv(exam, submitted));
+    if (hasCq) wireCq();
+
+    // Free reports (no email needed): browser print dialog -> "Save as PDF".
+    const reportFor = (s) => EduReport.buildStudentReport({
+      examTitle: exam.title, studentName: s.studentName, roll: s.studentRoll,
+      totalScore: s.totalScore, maxScore: s.maxScore,
+      questions: exam.questions, answers: s.answers || {}, cqMarks: s.cqMarks,
+    });
+    document.getElementById("printAllBtn")?.addEventListener("click", () => {
+      if (submitted.length === 0) { EduUtils.toast("No submissions to print yet.", "info"); return; }
+      EduReport.print(
+        EduReport.buildClassSummary({ examTitle: exam.title, questions: exam.questions, submissions: submitted }) +
+        submitted.map(reportFor).join("")
+      );
+    });
+    document.querySelectorAll(".rptBtn").forEach(b => b.addEventListener("click", () => {
+      EduReport.print(reportFor(submitted[Number(b.dataset.i)]));
+    }));
+  }
+
+  // ---------- Written (CQ) answers: AI grading + manual review ----------
+  async function saveCqMarks(s, marks) {
+    const merged = { ...(s.cqMarks || {}), ...marks };
+    // Score of the auto-graded part (stored at submit time); fall back if an old record lacks it.
+    const base = s.autoScore !== undefined && s.autoScore !== null
+      ? Number(s.autoScore) || 0
+      : (Number(s.totalScore) || 0) - EduUtils.cqSum(s.cqMarks, exam.questions);
+    const total = base + EduUtils.cqSum(merged, exam.questions);
+    await updateDoc(doc(db, "submissions", s.id), { cqMarks: merged, totalScore: total });
+    s.cqMarks = merged; s.totalScore = total;
+  }
+
+  function wireCq() {
+    const st = EduAI.getSettings();
+    $("aiModel").value = st.model;
+    if (st.apiKey) $("aiKey").placeholder = "Extra key saved in this browser (type to replace)";
+    $("aiKeyCount").textContent = "🔒 Server keys in use.";
+    $("aiSaveBtn").addEventListener("click", () => {
+      const ok = EduAI.saveSettings($("aiKey").value.trim(), $("aiModel").value.trim());
+      $("aiKey").value = "";
+      EduUtils.toast(ok ? "Saved." : "Couldn't save (browser blocks storage).", ok ? "success" : "error");
+    });
+    $("aiRunBtn").addEventListener("click", runAi);
+    document.querySelectorAll(".reviewBtn").forEach((b) => b.addEventListener("click", () => openReview(submitted[Number(b.dataset.i)])));
+  }
+
+  async function runAi() {
+    if (aiRunning) return;
+    const typed = $("aiKey").value.trim();
+    if (typed || $("aiModel").value.trim()) EduAI.saveSettings(typed, $("aiModel").value.trim());
+    const { model } = EduAI.getSettings();
+    const extraKey = EduAI.getSettings().apiKey;
+    const force = $("aiForce").checked;
+    const cqQs = exam.questions.filter((q) => q.type === "cq");
+    const needs = (s, q) => { const m = s.cqMarks && s.cqMarks[q.id]; return !m || (force && m.by !== "teacher"); };
+    const targets = submitted.filter((s) => cqQs.some((q) => needs(s, q)));
+    if (targets.length === 0) { EduUtils.toast("Nothing left to grade.", "info"); return; }
+
+    aiRunning = true; $("aiRunBtn").disabled = true;
+    let done = 0, failed = 0, stopMsg = "";
+    for (const s of targets) {
+      $("aiProgress").textContent = `Grading ${done + failed + 1} / ${targets.length}…`;
+      const items = cqQs.filter((q) => needs(s, q)).map((q) => ({
+        id: q.id, question: q.text, max: Number(q.points) || 0, reference: q.modelAnswer || "", answer: (s.answers || {})[q.id],
+      }));
+      try {
+        const marks = await EduAI.gradeBatch({ model, items, extraKey });
+        if (Object.keys(marks).length === 0) { failed++; continue; }
+        await saveCqMarks(s, marks);
+        done++;
+      } catch (e) {
+        console.error(e); failed++;
+        if (e.fatal) { stopMsg = e.message; break; }
+      }
+      await EduAI.sleep(1200); // be gentle with free-tier rate limits
+    }
+    aiRunning = false;
+    EduUtils.toast(`AI grading: ${done} done, ${failed} failed.`, failed ? "error" : "success");
+    if (stopMsg) alert("Stopped: " + stopMsg + "\n\nCheck the API key / model name / quota and press the button again. Students already graded are kept.");
+    await load(currentUid);
+  }
+
+  function openReview(s) {
+    const cqQs = exam.questions.filter((q) => q.type === "cq");
+    let dlg = $("reviewDlg");
+    if (!dlg) {
+      dlg = document.createElement("dialog");
+      dlg.id = "reviewDlg";
+      dlg.style.cssText = "max-width:720px; width:92%; border:none; border-radius:12px; padding:20px; max-height:88vh; overflow:auto;";
+      document.body.appendChild(dlg);
+    }
+    const esc = EduUtils.escapeHtml;
+    dlg.innerHTML = `<h3 style="margin-top:0;">${esc(s.studentName)} — written answers</h3>` + cqQs.map((q) => {
+      const m = s.cqMarks && s.cqMarks[q.id];
+      return `
+        <div style="border-top:1px solid #e5e7eb; padding:12px 0;">
+          <div><strong>${esc(q.text)}</strong></div>
+          <div style="white-space:pre-wrap; background:#f9fafb; padding:8px; border-radius:6px; margin:6px 0;">${esc(String((s.answers || {})[q.id] || "(no answer)"))}</div>
+          <details><summary style="cursor:pointer; font-size:13px;">Reference answer</summary><div style="white-space:pre-wrap; font-size:13px;">${esc(q.modelAnswer || "")}</div></details>
+          <div style="display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+            Marks <input type="number" class="rvMark" data-qid="${esc(q.id)}" min="0" max="${Number(q.points) || 0}" step="0.5" value="${m ? m.earned : ""}" style="width:80px; margin:0;"> / ${Number(q.points) || 0}
+            ${m ? `<span style="font-size:12px; color:var(--muted);">(${m.by === "teacher" ? "teacher" : "AI"})</span>` : `<span style="font-size:12px; color:var(--muted);">(not marked)</span>`}
+          </div>
+          <input type="text" class="rvFb" data-qid="${esc(q.id)}" placeholder="Feedback (optional)" value="${esc(m ? m.feedback || "" : "")}" style="margin:8px 0 0;">
+        </div>`;
+    }).join("") + `
+      <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:10px;">
+        <button class="btn secondary" id="rvCancel">Cancel</button>
+        <button class="btn success" id="rvSave">Save marks</button>
+      </div>`;
+    $("rvCancel").addEventListener("click", () => dlg.close());
+    $("rvSave").addEventListener("click", async () => {
+      const marks = {};
+      dlg.querySelectorAll(".rvMark").forEach((inp) => {
+        if (inp.value === "") return;
+        const q = cqQs.find((x) => x.id === inp.dataset.qid);
+        const max = Number(q.points) || 0;
+        let v = Number(inp.value);
+        if (!Number.isFinite(v)) return;
+        v = Math.min(max, Math.max(0, Math.round(v * 2) / 2));
+        const fbEl = Array.from(dlg.querySelectorAll(".rvFb")).find((e) => e.dataset.qid === inp.dataset.qid);
+        marks[q.id] = { earned: v, max, feedback: (fbEl ? fbEl.value : "").trim().slice(0, 400), by: "teacher" };
+      });
+      try {
+        await saveCqMarks(s, marks);
+        dlg.close();
+        EduUtils.toast("Marks saved.", "success");
+        await load(currentUid);
+      } catch (e) { EduUtils.toast("Couldn't save: " + e.message, "error"); }
+    });
+    dlg.showModal();
+  }
+
+  // Quote every cell, neutralise spreadsheet formulas (=,+,-,@), and prefix a BOM so
+  // Excel shows Bangla names correctly.
+  function csvCell(v) {
+    let t = v === undefined || v === null ? "" : v;
+    if (typeof t === "string" && /^[=+\-@\t\r]/.test(t)) t = "'" + t;
+    return `"${String(t).replace(/"/g, '""')}"`;
+  }
+
+  function exportCsv(exam, submissions) {
+    const qs = exam.questions || [];
+    const lines = [["Name", "Roll", "Score", "Max", "Percent", "TabSwitches", ...qs.map((_, i) => `Q${i + 1}`)].map(csvCell).join(",")];
+    submissions.forEach(s => {
+      const percent = s.maxScore > 0 ? Math.round((s.totalScore / s.maxScore) * 100) : 0;
+      const marks = qs.map(q => q.type === "cq" ? ((s.cqMarks && s.cqMarks[q.id]) ? s.cqMarks[q.id].earned : "") : EduUtils.gradeQuestion(q, (s.answers || {})[q.id]).earned);
+      lines.push([s.studentName, s.studentRoll || "", s.totalScore, s.maxScore, percent, s.tabSwitchCount || 0, ...marks].map(csvCell).join(","));
+    });
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${(exam.title || "exam").replace(/[^\p{L}\p{N}]+/gu, "_")}_results.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+</script>
+</body>
+</html>
